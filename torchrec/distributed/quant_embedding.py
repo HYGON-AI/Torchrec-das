@@ -343,7 +343,12 @@ def _construct_jagged_tensors_tw(
                     embeddings_i,
                 )
 
-            lengths = features_i.lengths().view(-1, features_i.stride())
+            # Output embeddings have been gathered onto one device. Move the
+            # jagged metadata there as well, so offsets and their consumer use
+            # the same device stream instead of racing a peer-device cumsum.
+            lengths = features_i.lengths().to(
+                device=embeddings_i.device, non_blocking=True
+            ).view(-1, features_i.stride())
             values = features_i.values()
             embeddings_list = _fx_split_embeddings_per_feature_length(
                 embeddings_i, features_i
@@ -351,6 +356,7 @@ def _construct_jagged_tensors_tw(
             stride = features_i.stride()
             lengths_tuple = torch.unbind(lengths.view(-1, stride), dim=0)
             if need_indices:
+                values = values.to(device=embeddings_i.device, non_blocking=True)
                 values_list = _fx_split_embeddings_per_feature_length(
                     values, features_i
                 )
