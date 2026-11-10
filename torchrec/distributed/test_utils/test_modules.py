@@ -19,7 +19,7 @@ Usage:
 
 # Try to import OSS DistributedShampoo
 # This will be available when installed via: pip install distributed-shampoo
-from distributed_shampoo import DistributedShampoo
+from distributed_shampoo.distributed_shampoo import DistributedShampoo
 
 
 __all__ = ["DistributedShampoo"]

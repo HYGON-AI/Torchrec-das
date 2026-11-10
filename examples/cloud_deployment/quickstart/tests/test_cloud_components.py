@@ -16,15 +16,15 @@ input validation, and multi-node setup for each cloud provider.
 
 import unittest
 
-from torchrec.github.examples.cloud_deployment.aws.cloud_component import (
+from examples.cloud_deployment.aws.cloud_component import (
     run_dlrm_aws,
     run_dlrm_aws_spot,
 )
-from torchrec.github.examples.cloud_deployment.azure.cloud_component import (
+from examples.cloud_deployment.azure.cloud_component import (
     run_dlrm_azure,
     run_dlrm_azure_spot,
 )
-from torchrec.github.examples.cloud_deployment.gcp.cloud_component import (
+from examples.cloud_deployment.gcp.cloud_component import (
     run_dlrm_gcp,
     run_dlrm_gcp_preemptible,
 )

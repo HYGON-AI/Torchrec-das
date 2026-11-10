@@ -27,7 +27,7 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.nn as nn
 from torchrec import EmbeddingBagCollection, KeyedJaggedTensor
-from torchrec.github.examples.cloud_deployment.quickstart.train_torchrec_quickstart import (
+from examples.cloud_deployment.quickstart.train_torchrec_quickstart import (
     cleanup_distributed,
     DLRM,
     MLP,

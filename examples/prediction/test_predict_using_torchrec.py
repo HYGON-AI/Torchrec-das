@@ -17,7 +17,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Import using the full module path
-from torchrec.github.examples.prediction.predict_using_torchrec import (
+from examples.prediction.predict_using_torchrec import (
     create_kjt_from_batch,
     DLRMRatingWrapper,
     RecommendationDataset,
