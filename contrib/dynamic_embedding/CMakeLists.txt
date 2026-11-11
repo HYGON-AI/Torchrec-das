@@ -4,6 +4,10 @@ project(torchrec_dynamic_embedding
         VERSION 0.0.1
         LANGUAGES CXX C)
 
+# PyTorch 2.14 requires C++20 in its public headers.
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 option(TDE_TORCH_BASE_DIR "torch python directory" "")
 
 if (NOT TDE_TORCH_BASE_DIR)

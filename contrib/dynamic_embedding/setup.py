@@ -15,7 +15,7 @@ from skbuild import setup
 
 extra_cmake_args = []
 
-if sys.platform == "linux":
+if sys.platform == "linux" and torch.version.cuda is not None:
     _nvcc_paths = (
         []
         if os.getenv("CMAKE_CUDA_COMPILER") is None
@@ -53,6 +53,7 @@ setup(
         "-DCMAKE_BUILD_TYPE=Release",
         f"-DTDE_TORCH_BASE_DIR={os.path.dirname(torch.__file__)}",
         "-DTDE_WITH_TESTING=OFF",
+        f"-DTDE_WITH_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
     ]
     + extra_cmake_args,
     cmake_install_dir="src",

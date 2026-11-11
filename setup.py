@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import List
 
-from setuptools import find_packages, setup
+from setuptools import find_namespace_packages, setup
 
 ROOT_DIR = Path(__file__).parent.resolve()
 
@@ -53,7 +53,7 @@ def main(argv: List[str]) -> None:
     args, unknown = parse_args(argv)
 
     with open(
-        os.path.join(os.path.dirname(__file__), "README.MD"), encoding="utf8"
+        os.path.join(os.path.dirname(__file__), "README.md"), encoding="utf8"
     ) as f:
         readme = f.read()
     with open(
@@ -68,15 +68,23 @@ def main(argv: List[str]) -> None:
 
     print(f"-- torchrec building version: {version}")
 
-    packages = find_packages(
+    packages = find_namespace_packages(
+        include=("torchrec", "torchrec.*"),
         exclude=(
             "*tests",
+            "*tests.*",
             "*test",
-            "examples",
+            "*test.*",
+            "*examples",
             "*examples.*",
             "*benchmarks",
+            "*benchmarks.*",
             "*build",
+            "*build.*",
             "*rfc",
+            "*rfc.*",
+            "*.__pycache__",
+            "*.__pycache__.*",
         )
     )
     sys.argv = [sys.argv[0]] + unknown
