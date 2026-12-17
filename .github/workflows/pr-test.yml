@@ -1,0 +1,331 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+name: pr-test
+
+on:
+  # pull_request_target 在 base 仓库上下文运行, fork PR 才能读取仓库/组织变量
+  pull_request_target:
+    branches:
+      - v1.9.0-hcu
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: "32"
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+
+jobs:
+  build:
+    name: build (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }}, py${{ matrix.py_version }})
+    outputs:
+      target_sha: ${{ steps.merge.outputs.target_sha }}
+    # 只有打了 ready hcu 标签的 PR 才跑; 打其它标签或未加标签时不触发
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ready hcu') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ready hcu')
+    # 编译不占卡, 使用 hygon-build 池
+    runs-on: hygon-build
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk_version: "26.10"
+            pip_index_suffix: nightly/dtk2610/+simple/
+            torch_version: "2.14.1"
+            triton_version: "3.8.0"
+            py_version: "3.12"
+    env:
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      TRITON_VERSION: ${{ matrix.triton_version }}
+      DTK_VERSION: ${{ matrix.dtk_version }}
+    container:
+      # DTK 基础镜像, 自带 /opt/dtk 与 gcc-toolset-13; 设备与共享内存由 ARC job 模板注入
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-rockylinux8.6-py${{ matrix.py_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # base 仓库中的 PR head ref, 兼容 fork PR
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 配置内网 pip 源
+        shell: bash
+        run: |
+          {
+            echo "PIP_INDEX_URL=${PYPI_URL}/${{ matrix.pip_index_suffix }}"
+            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 合入最新 v1.9.0-hcu
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          target_sha="$(git rev-parse origin/v1.9.0-hcu)"
+          git -c user.name='TorchRec CI' -c user.email='ci@localhost' \
+              merge --no-edit "${target_sha}"
+          echo "target_sha=${target_sha}" >> "${GITHUB_OUTPUT}"
+          echo "Integrated v1.9.0-hcu ${target_sha}"
+
+      - name: 安装 AICC
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget -O /tmp/hcu_llvm_installer.sh "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh"
+          bash /tmp/hcu_llvm_installer.sh
+          rm -f /tmp/hcu_llvm_installer.sh
+
+      - name: 安装 torch、triton、fbgemm-gpu 与编译依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir \
+            "torch==${TORCH_VERSION}" \
+            "triton==${TRITON_VERSION}"
+          # 锁定 scikit-build<1.0 (0.18.1), 避免 1.0.0 破坏 setup.py 的 -D 参数传递
+          python3 -m pip install --no-cache-dir -r requirements.txt "scikit-build<1.0" auditwheel patchelf
+          # 最后按 DTK/Torch/Python 版本重装内网 HCU 版 fbgemm-gpu, 避免被 requirements.txt 覆盖或装串 torch 版本
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/install_fbgemm.py"
+
+      - name: 编译 TorchRec 与 Dynamic Embedding manylinux wheel
+        shell: bash
+        run: |
+          set -eo pipefail
+          # DTK 的 env.sh 可能引用未初始化变量, 在 set -u 之前加载
+          if [ -f /opt/rh/gcc-toolset-13/enable ]; then
+            # shellcheck disable=SC1091
+            source /opt/rh/gcc-toolset-13/enable
+          fi
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          export LD_LIBRARY_PATH="/opt/mpi/lib:${LD_LIBRARY_PATH:-}"
+          set -u
+
+          raw_wheels="${GITHUB_WORKSPACE}/build/rocm/raw_wheels"
+          wheels="${GITHUB_WORKSPACE}/build/rocm/wheels"
+          mkdir -p "${raw_wheels}" "${wheels}"
+
+          torch_libs=$(python3 -c 'import os, torch; print(os.path.join(os.path.dirname(os.path.dirname(torch.__file__)), "torch.libs"))')
+          gflags=("${torch_libs}"/libgflags-*.so*)
+          glog=("${torch_libs}"/libglog-*.so*)
+          test -f "${gflags[0]}" && test -f "${glog[0]}"
+
+          cd "${GITHUB_WORKSPACE}/contrib/dynamic_embedding"
+          python3 setup.py bdist_wheel --dist-dir "${raw_wheels}" -- \
+            "-DGFLAGS_LIBRARY=${gflags[0]}" "-DGLOG_LIBRARY=${glog[0]}"
+
+          cd "${GITHUB_WORKSPACE}"
+          python3 setup.py bdist_wheel --dist-dir "${raw_wheels}"
+
+          bash "${GITHUB_WORKSPACE}/.github/scripts/manylinux_repair.sh" \
+            "${raw_wheels}" "${wheels}"
+
+      - name: 上传 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: torchrec-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          path: build/rocm/wheels/*.whl
+          if-no-files-found: error
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
+
+  test:
+    name: test (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }}, py${{ matrix.py_version }})
+    needs: build
+    # 2 卡池, 满足 test_installation.py (--nproc-per-node=2) 与分布式单测需求
+    runs-on: hygon-bw1100-2card
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk_version: "26.10"
+            pip_index_suffix: nightly/dtk2610/+simple/
+            torch_version: "2.14.1"
+            triton_version: "3.8.0"
+            py_version: "3.12"
+    env:
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      TRITON_VERSION: ${{ matrix.triton_version }}
+      DTK_VERSION: ${{ matrix.dtk_version }}
+    container:
+      # DTK 基础镜像, 自带 /opt/dtk; 设备由 ARC job 模板注入
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-rockylinux8.6-py${{ matrix.py_version }}
+    steps:
+      - name: Checkout 测试用例
+        uses: actions/checkout@v4
+        with:
+          # base 仓库中的 PR head ref, 兼容 fork PR
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 合入同一 v1.9.0-hcu commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          git -c user.name='TorchRec CI' -c user.email='ci@localhost' \
+              merge --no-edit "${{ needs.build.outputs.target_sha }}"
+          echo "Integrated v1.9.0-hcu ${{ needs.build.outputs.target_sha }}"
+
+      - name: 配置内网 pip 源
+        shell: bash
+        run: |
+          {
+            echo "PIP_INDEX_URL=${PYPI_URL}/${{ matrix.pip_index_suffix }}"
+            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 安装 AICC
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget -O /tmp/hcu_llvm_installer.sh "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh"
+          bash /tmp/hcu_llvm_installer.sh
+          rm -f /tmp/hcu_llvm_installer.sh
+
+      - name: 下载 wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: torchrec-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          path: wheels
+
+      - name: 安装 torch、wheel 与测试依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir \
+            "torch==${TORCH_VERSION}" \
+            "triton==${TRITON_VERSION}" \
+            pytest pytest-rerunfailures
+          python3 -m pip install --no-cache-dir -r requirements.txt "scikit-build<1.0"
+
+          # 安装 facebookresearch/optimizers (v1.0.0)
+          git clone -b v1.0.0 --depth 1 https://github.com/facebookresearch/optimizers.git /tmp/vendor/optimizers
+          python3 -m pip install --no-cache-dir /tmp/vendor/optimizers
+          rm -rf /tmp/vendor
+
+          # 安装内网 DTK 26.10 对应的 faiss 1.9.0
+          python3 -m pip install --no-cache-dir "faiss>=1.9.0,<1.10"
+
+          # 最后按 DTK/Torch/Python 版本强制安装内网 HCU 版 fbgemm-gpu 与本次编译产出的两个 wheel
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/install_fbgemm.py"
+          python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
+            wheels/torchrec-*.whl \
+            wheels/torchrec_dynamic_embedding-*.whl
+
+      - name: 运行 TorchRec 安装验证与 GPU 单元测试
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: "1"
+          TORCH_SHOW_CPP_STACKTRACES: "1"
+        shell: bash
+        run: |
+          set -eo pipefail
+          if [ -f /opt/rh/gcc-toolset-13/enable ]; then
+            # shellcheck disable=SC1091
+            source /opt/rh/gcc-toolset-13/enable
+          fi
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          export LD_LIBRARY_PATH="/opt/mpi/lib:${LD_LIBRARY_PATH:-}"
+
+          REPORT_DIR="${GITHUB_WORKSPACE}/reports"
+          mkdir -p "${REPORT_DIR}"
+
+          # 1. 从源码目录外部运行导入校验与 2 卡安装冒烟测试, 确保测的是已安装的 wheel
+          example=$(mktemp -d)
+          cp "${GITHUB_WORKSPACE}/test_installation.py" "${example}/"
+          (
+            cd "${example}"
+            python3 -c "import torch, fbgemm_gpu, torchrec, torchrec_dynamic_embedding; print('torch:', torch.__version__, 'fbgemm:', fbgemm_gpu.__version__, fbgemm_gpu.__variant__, 'gpus:', torch.cuda.device_count()); assert fbgemm_gpu.__variant__ == 'rocm'; assert torch.cuda.device_count() >= 2"
+            python3 -m torch.distributed.run --standalone --nproc-per-node=2 test_installation.py
+          )
+          rm -rf "${example}"
+
+          # 2. 运行 TorchRec 全量 GPU 单元测试 (对齐上游 unittest_ci.yml 忽略列表, 跳过 TPU 目录, 失败自动重试 1 次消化端口冲突)
+          cd "${GITHUB_WORKSPACE}"
+          python3 -m pytest torchrec -v -s \
+            -o junit_family=xunit1 \
+            --junitxml="${REPORT_DIR}/junit-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}.xml" \
+            -W ignore::pytest.PytestCollectionWarning \
+            --continue-on-collection-errors \
+            --reruns 1 --reruns-delay 2 \
+            --ignore=torchrec/experimental/torch_tpu \
+            --ignore=torchrec/distributed/tests/test_comm.py \
+            --ignore=torchrec/distributed/tests/test_infer_shardings.py \
+            --ignore=torchrec/distributed/tests/test_keyed_jagged_tensor_pool.py \
+            --ignore=torchrec/distributed/tests/test_pt2_multiprocess.py \
+            --ignore=torchrec/distributed/tests/test_pt2.py \
+            --ignore=torchrec/distributed/tests/test_quant_model_parallel.py \
+            --ignore=torchrec/distributed/tests/test_quant_pruning.py \
+            --ignore=torchrec/distributed/tests/test_quant_sequence_model_parallel.py \
+            --ignore=torchrec/distributed/tests/test_cache_prefetch.py \
+            --ignore=torchrec/distributed/tests/test_fp_embeddingbag_single_rank.py \
+            --ignore=torchrec/distributed/tests/test_infer_utils.py \
+            --ignore=torchrec/distributed/tests/test_fx_jit.py \
+            --ignore=torchrec/distributed/tests/test_model_parallel_hierarchical.py \
+            --ignore-glob='**/test_utils/' \
+            --ignore-glob='torchrec/metrics/' \
+            --ignore-glob='*test_train_pipeline*' \
+            --ignore-glob='torchrec/distributed/tests/test_model_parallel_gloo*' \
+            --ignore-glob='torchrec/inference/inference_legacy/tests*' \
+            --ignore-glob='*test_model_parallel_nccl*' \
+            -k "not _disabled_in_oss_compatibility"
+
+      - name: 上传 JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-xml-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          path: reports/junit-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}.xml
+          if-no-files-found: error
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
+
+  report:
+    name: report
+    needs: test
+    # 仅当 test 实际执行过 (成功或失败) 时发布报告; 未打 ready hcu 或 build 失败跳过时不触发
+    if: always() && (needs.test.result == 'success' || needs.test.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载 JUnit XML
+        uses: actions/download-artifact@v4
+        with:
+          pattern: junit-xml-*
+          merge-multiple: true
+          path: reports
+
+      - name: 发布单元测试结果
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: PR 测试结果
+          check_name: TorchRec 单元测试结果
