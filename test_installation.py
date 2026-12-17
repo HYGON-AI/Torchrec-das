@@ -71,6 +71,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+# Smoke test entrypoint for distributed TorchRec installation.
 @record
 def main(argv: List[str]) -> None:
     args = parse_args(argv)
