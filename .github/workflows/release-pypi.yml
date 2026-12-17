@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+name: release-pypi
+
+on:
+  push:
+    branches:
+      - v1.9.0-hcu
+
+  workflow_dispatch:
+    inputs:
+      dtk_version:
+        description: "DTK 版本"
+        required: false
+        default: "26.10"
+      torch_version:
+        description: "PyTorch 版本"
+        required: false
+        default: "2.14.1"
+      triton_version:
+        description: "Triton 版本"
+        required: false
+        default: "3.8.0"
+      py_version:
+        description: "Python 版本"
+        required: false
+        default: "3.12"
+      commit:
+        description: "要构建的 commit SHA (留空使用触发分支最新提交)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  CMAKE_BUILD_PARALLEL_LEVEL: "32"
+
+jobs:
+  compile:
+    concurrency:
+      group: release-nightly-hcu-${{ github.ref }}-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+      cancel-in-progress: true
+    runs-on: hygon-build
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('{{"include":[{{"dtk_version":"{0}","torch_version":"{1}","triton_version":"{2}","py_version":"{3}"}}]}}', inputs.dtk_version, inputs.torch_version, inputs.triton_version, inputs.py_version)) || fromJSON('{"include":[{"dtk_version":"26.10","torch_version":"2.14.1","triton_version":"3.8.0","py_version":"3.12"}]}') }}
+    env:
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      TRITON_VERSION: ${{ matrix.triton_version }}
+      DTK_VERSION: ${{ matrix.dtk_version }}
+    container:
+      # DTK 基础镜像, 自带 /opt/dtk 与 gcc-toolset-13; 设备与共享内存由 ARC job 模板注入
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-rockylinux8.6-py${{ matrix.py_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 仅手动触发且填写了 commit 时才覆盖; push 一律构建最新提交
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.commit || github.sha }}
+
+      - name: 配置内网 pip 源
+        shell: bash
+        run: |
+          {
+            echo "PIP_INDEX_URL=${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
+            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 安装 AICC
+        shell: bash
+        env:
+          RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+        run: |
+          set -euo pipefail
+          wget -O /tmp/hcu_llvm_installer.sh "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh"
+          bash /tmp/hcu_llvm_installer.sh
+          rm -f /tmp/hcu_llvm_installer.sh
+
+      - name: 安装 torch、triton、fbgemm-gpu 与编译依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir \
+            "torch==${TORCH_VERSION}" \
+            "triton==${TRITON_VERSION}"
+          # 锁定 scikit-build<1.0 (0.18.1), 避免 1.0.0 破坏 setup.py 的 -D 参数传递
+          python3 -m pip install --no-cache-dir -r requirements.txt "scikit-build<1.0" auditwheel patchelf
+          # 最后按 DTK/Torch/Python 版本重装内网 HCU 版 fbgemm-gpu, 避免被 requirements.txt 覆盖或装串 torch 版本
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/install_fbgemm.py"
+
+      - name: 编译 TorchRec 与 Dynamic Embedding manylinux wheel
+        shell: bash
+        run: |
+          set -eo pipefail
+          # DTK 的 env.sh 可能引用未初始化变量, 在 set -u 之前加载
+          if [ -f /opt/rh/gcc-toolset-13/enable ]; then
+            # shellcheck disable=SC1091
+            source /opt/rh/gcc-toolset-13/enable
+          fi
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          export LD_LIBRARY_PATH="/opt/mpi/lib:${LD_LIBRARY_PATH:-}"
+          set -u
+
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+          raw_wheels="${GITHUB_WORKSPACE}/build/rocm/raw_wheels"
+          wheels="${GITHUB_WORKSPACE}/build/rocm/wheels"
+          mkdir -p "${raw_wheels}" "${wheels}"
+
+          torch_libs=$(python3 -c 'import os, torch; print(os.path.join(os.path.dirname(os.path.dirname(torch.__file__)), "torch.libs"))')
+          gflags=("${torch_libs}"/libgflags-*.so*)
+          glog=("${torch_libs}"/libglog-*.so*)
+          test -f "${gflags[0]}" && test -f "${glog[0]}"
+
+          cd "${GITHUB_WORKSPACE}/contrib/dynamic_embedding"
+          python3 setup.py bdist_wheel --dist-dir "${raw_wheels}" -- \
+            "-DGFLAGS_LIBRARY=${gflags[0]}" "-DGLOG_LIBRARY=${glog[0]}"
+
+          cd "${GITHUB_WORKSPACE}"
+          # OFFICIAL_RELEASE=1 避免 setup.py 预拼 +<sha7>, 统一交由 CIUpload REPAIR 追加后缀
+          OFFICIAL_RELEASE=1 python3 setup.py bdist_wheel --dist-dir "${raw_wheels}"
+
+          bash "${GITHUB_WORKSPACE}/.github/scripts/manylinux_repair.sh" \
+            "${raw_wheels}" "${wheels}"
+
+      - name: CIUpload REPAIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          python3 -m pip install --no-cache-dir ciupload
+          DTK_VER=$(cat /opt/dtk/.info/rocm_version | tr -d '.')
+          WHEEL_COMMIT_SHA="$(git rev-parse HEAD)"
+          mkdir -p output
+          for whl in build/rocm/wheels/*.whl; do
+            CIUpload REPAIR \
+              --dtk_version "${DTK_VER}" \
+              --torch_version "${TORCH_VERSION}" \
+              --git_commit "${WHEEL_COMMIT_SHA}" \
+              --outputdir output \
+              -f "${whl}"
+          done
+
+      - name: CIUpload NIGHTLY
+        if: ${{ github.event_name == 'push' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DTK_VER=$(cat /opt/dtk/.info/rocm_version | tr -d '.')
+          for whl in output/*.whl; do
+            CIUpload NIGHTLY --devpi_url "${PYPI_URL}" --password "${{ secrets.PYPI_PASSWORD }}" \
+              --dtk_version "${DTK_VER}" \
+              -f "${whl}" --record
+          done
+
+      - name: 归档 wheel
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: torchrec-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          path: output/*.whl
+          if-no-files-found: error
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
