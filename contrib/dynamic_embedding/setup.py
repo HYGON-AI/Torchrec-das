@@ -57,5 +57,5 @@ setup(
     ]
     + extra_cmake_args,
     cmake_install_dir="src",
-    version="0.0.1",
+    version="1.9.0",
 )
